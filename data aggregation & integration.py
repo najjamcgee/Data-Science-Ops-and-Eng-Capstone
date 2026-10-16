@@ -1,0 +1,114 @@
+import os
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import rasterio
+from rasterstats import zonal_stats
+
+# loading raw data
+atlanta_neighborhods = "/Users/sydneelear/Desktop/capstone data/Official Atlanta Neighborhood Boundaries.geojson"
+lst_raster = "/Users/sydneelear/Desktop/capstone data/LST 08_23_2023 17_07_13.tif"
+tree_canopy_raster = "/Users/sydneelear/Desktop/capstone data/NLCD Land Cover Data 2023/nlcd_tcc_conus_wgs84_v2025-6_20230101_20231231_76c83eeb-36c7-4a4f-88ce-4d385a180cce.tiff"
+impervious_surfaces_raster = "/Users/sydneelear/Desktop/capstone data/NLCD Land Cover Data 2023/Annual_NLCD_FctImp_2023_CU_C1V2_76c83eeb-36c7-4a4f-88ce-4d385a180cce.tiff"
+land_cover_raster = "/Users/sydneelear/Desktop/capstone data/NLCD Land Cover Data 2023/Annual_NLCD_LndCov_2023_CU_C1V2_76c83eeb-36c7-4a4f-88ce-4d385a180cce.tiff"
+
+# output path configuration
+output_dir = "/Users/sydneelear/Desktop/capstone data"
+output_csv = os.path.join(output_dir, "aggregated_data.csv")
+os.makedirs(output_dir, exist_ok = True)
+
+
+
+# base geo dataframe to align neighborhood boundaries with rasters
+base_gdf = gpd.read_file(atlanta_neighborhods)
+
+
+
+# lst (target)
+# aligning neighborhood boundaries
+with rasterio.open(lst_raster) as src:
+    gdf_lst = base_gdf.to_crs(src.crs)
+
+# extracting lst
+lst_stats = zonal_stats(gdf_lst, lst_raster, stats = ["mean", "min", "max", "std"], nodata = np.nan)
+
+# converting from kelvins to celsius
+base_gdf['lst_mean_c'] = [(s["mean"] - 273.15) if (s["mean"] and s["mean"] > 100) else np.nan for s in lst_stats]
+base_gdf['lst_min_c'] = [(s["min"] - 273.15) if (s["min"] and s["min"] > 100) else np.nan for s in lst_stats]
+base_gdf['lst_max_c'] = [(s["max"] - 273.15) if (s["max"] and s["max"] > 100) else np.nan for s in lst_stats]
+base_gdf['lst_std_c'] = [s['std'] for s in lst_stats]
+
+
+
+# tree canopy percentage
+# aligning neighborhood boundaries
+with rasterio.open(tree_canopy_raster) as src:
+    gdf_canopy = base_gdf.to_crs(src.crs)
+
+# extracting tree canopy pct
+tree_canopy_stats = zonal_stats(gdf_canopy, tree_canopy_raster, stats = ['mean', 'std'], nodata = 255)
+base_gdf['tree_canopy_mean'] = [s['mean'] for s in tree_canopy_stats]
+base_gdf['tree_canopy_std'] = [s['std'] for s in tree_canopy_stats]
+
+
+
+# extracting impervious surface percentages
+# aligning neighborhood boundaries
+with rasterio.open(impervious_surfaces_raster) as src:
+    gdf_imp = base_gdf.to_crs(src.crs)
+
+# extracting impervious surfaces pct
+impervious_surfaces_stats = zonal_stats(gdf_imp, impervious_surfaces_raster, stats = ['mean', 'std'], nodata = 255)
+base_gdf['impervious_surfaces_mean'] = [s['mean'] for s in impervious_surfaces_stats]
+base_gdf ['impervious_surfaces_std'] = [s['std'] for s in impervious_surfaces_stats]
+
+
+
+# nlcd classes (categorical)
+# aligning neighborhood boundaries
+with rasterio.open(land_cover_raster) as src:
+    gdf_lc = base_gdf.to_crs(src.crs)
+
+# extracting nlcd classes
+land_cover_stats = zonal_stats(gdf_lc, land_cover_raster, categorical = True)
+land_cover_df = pd.DataFrame(land_cover_stats).fillna(0)
+total_pixels = land_cover_df.sum(axis = 1)
+
+# class 11: open water
+base_gdf['pct_nlcd_water_11'] = ((land_cover_df.get(11,0)/total_pixels)*100.0 if 11 in land_cover_df else 0.0)
+# class 21: developed, open space
+base_gdf['pct_nlcd_dev_open_21'] = ((land_cover_df.get(21,0)/total_pixels)*100.0 if 21 in land_cover_df else 0.0)
+# class 22: developed, low intensity
+base_gdf['pct_nlcd_dev_low_22'] = ((land_cover_df.get(22,0)/total_pixels)*100.0 if 22 in land_cover_df else 0.0)
+# class 23: developed, medium intensity
+base_gdf['pct_nlcd_dev_med_23'] = ((land_cover_df.get(23,0)/total_pixels)*100.0 if 23 in land_cover_df else 0.0)
+# class 24: developed, high intensity
+base_gdf['pct_nlcd_dev_high_24'] = ((land_cover_df.get(24,0)/total_pixels)*100.0 if 24 in land_cover_df else 0.0)
+# combining forest classes (41: deciduous, 42: evergreen, 43: mixed, 90: woody wetlands)
+forest_pixels = (land_cover_df.get(41, 0) + land_cover_df.get(42, 0) + land_cover_df.get(43, 0) + land_cover_df.get (90,0))
+base_gdf['pct_nlcd_forest_total'] = (forest_pixels/total_pixels) * 100.0
+
+
+
+# export csv
+id_cols = [col for col in ['OBJECTID', 'NAME', 'NEIGHBORHO', 'NPU', 'GlobalID', 'STATENAME'] if col in base_gdf.columns]
+
+data_cols = [
+    'lst_mean_c',
+    'lst_min_c',
+    'lst_max_c',
+    'lst_std_c',
+    'tree_canopy_mean',
+    'tree_canopy_std',
+    'impervious_surfaces_mean',
+    'impervious_surfaces_std',
+    'pct_nlcd_water_11',
+    'pct_nlcd_dev_open_21',
+    'pct_nlcd_dev_low_22',
+    'pct_nlcd_dev_med_23',
+    'pct_nlcd_dev_high_24',
+    'pct_nlcd_forest_total'
+]
+
+export_df = pd.DataFrame(base_gdf[id_cols + data_cols])
+export_df.to_csv(output_csv, index = False)
