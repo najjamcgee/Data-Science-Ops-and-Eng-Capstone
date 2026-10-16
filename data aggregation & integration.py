@@ -24,6 +24,11 @@ base_gdf = gpd.read_file(atlanta_neighborhods)
 
 
 
+# area of each neighborhood in sq meters
+base_gdf['area_sq_m'] = base_gdf.to_crs(epsg=32616).geometry.area
+
+
+
 # lst (target)
 # aligning neighborhood boundaries
 with rasterio.open(lst_raster) as src:
@@ -85,7 +90,7 @@ base_gdf['pct_nlcd_dev_med_23'] = ((land_cover_df.get(23,0)/total_pixels)*100.0 
 # class 24: developed, high intensity
 base_gdf['pct_nlcd_dev_high_24'] = ((land_cover_df.get(24,0)/total_pixels)*100.0 if 24 in land_cover_df else 0.0)
 # combining forest classes (41: deciduous, 42: evergreen, 43: mixed, 90: woody wetlands)
-forest_pixels = (land_cover_df.get(41, 0) + land_cover_df.get(42, 0) + land_cover_df.get(43, 0) + land_cover_df.get (90,0))
+forest_pixels = (land_cover_df.get(41,0) + land_cover_df.get(42,0) + land_cover_df.get(43,0) + land_cover_df.get (90,0))
 base_gdf['pct_nlcd_forest_total'] = (forest_pixels/total_pixels) * 100.0
 
 
@@ -94,6 +99,7 @@ base_gdf['pct_nlcd_forest_total'] = (forest_pixels/total_pixels) * 100.0
 id_cols = [col for col in ['OBJECTID', 'NAME', 'NEIGHBORHO', 'NPU', 'GlobalID', 'STATENAME'] if col in base_gdf.columns]
 
 data_cols = [
+    'area_sq_m',
     'lst_mean_c',
     'lst_min_c',
     'lst_max_c',
