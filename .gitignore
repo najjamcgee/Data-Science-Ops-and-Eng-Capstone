@@ -12,3 +12,8 @@ __pycache__/
 # Keep aggregated CSV and geojson boundaries tracked
 !aggregated_data.csv
 !*.geojson
+
+# Ignore heavy raw NLCD raster folder
+NLCD Land Cover Data 2023/
+*.tiff
+*.tif
