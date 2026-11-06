@@ -7,7 +7,10 @@ from rasterstats import zonal_stats
 
 # loading raw data
 atlanta_neighborhods = "/Users/sydneelear/Desktop/capstone data/Official Atlanta Neighborhood Boundaries.geojson"
-lst_raster = "/Users/sydneelear/Desktop/capstone data/LST 08_23_2023 17_07_13.tif"
+lst_raster_winter = "/Users/sydneelear/Desktop/capstone data/LST/LST 02_13_2023 20_36_21 Winter .tif"
+lst_raster_spring = "/Users/sydneelear/Desktop/capstone data/LST/LST 05_26_2023 20_33_29 Spring.tif"
+lst_raster_summer = "/Users/sydneelear/Desktop/capstone data/LST/LST 08_23_2023 17_07_13 Summer.tif"
+lst_raster_fall = "/Users/sydneelear/Desktop/capstone data/LST/LST 10_24_2023 16_19_49 Fall.tif"
 tree_canopy_raster = "/Users/sydneelear/Desktop/capstone data/NLCD Land Cover Data 2023/nlcd_tcc_conus_wgs84_v2025-6_20230101_20231231_76c83eeb-36c7-4a4f-88ce-4d385a180cce.tiff"
 impervious_surfaces_raster = "/Users/sydneelear/Desktop/capstone data/NLCD Land Cover Data 2023/Annual_NLCD_FctImp_2023_CU_C1V2_76c83eeb-36c7-4a4f-88ce-4d385a180cce.tiff"
 land_cover_raster = "/Users/sydneelear/Desktop/capstone data/NLCD Land Cover Data 2023/Annual_NLCD_LndCov_2023_CU_C1V2_76c83eeb-36c7-4a4f-88ce-4d385a180cce.tiff"
@@ -17,31 +20,13 @@ output_dir = "/Users/sydneelear/Desktop/capstone data"
 output_csv = os.path.join(output_dir, "aggregated_data.csv")
 os.makedirs(output_dir, exist_ok = True)
 
-
-
 # base geo dataframe to align neighborhood boundaries with rasters
 base_gdf = gpd.read_file(atlanta_neighborhods)
 
-
-
-# area of each neighborhood in sq meters
+# area and location of each neighborhood in sq meters
 base_gdf['area_sq_m'] = base_gdf.to_crs(epsg=32616).geometry.area
-
-
-
-# lst (target)
-# aligning neighborhood boundaries
-with rasterio.open(lst_raster) as src:
-    gdf_lst = base_gdf.to_crs(src.crs)
-
-# extracting lst
-lst_stats = zonal_stats(gdf_lst, lst_raster, stats = ["mean", "min", "max", "std"], nodata = np.nan)
-
-# converting from kelvins to celsius
-base_gdf['lst_mean_c'] = [(s["mean"] - 273.15) if (s["mean"] and s["mean"] > 100) else np.nan for s in lst_stats]
-base_gdf['lst_min_c'] = [(s["min"] - 273.15) if (s["min"] and s["min"] > 100) else np.nan for s in lst_stats]
-base_gdf['lst_max_c'] = [(s["max"] - 273.15) if (s["max"] and s["max"] > 100) else np.nan for s in lst_stats]
-base_gdf['lst_std_c'] = [s['std'] for s in lst_stats]
+base_gdf['centroid_x'] = base_gdf.to_crs(epsg=32616).geometry.centroid.x
+base_gdf['centroid_y'] = base_gdf.to_crs(epsg=32616).geometry.centroid.y
 
 
 
@@ -57,7 +42,7 @@ base_gdf['tree_canopy_std'] = [s['std'] for s in tree_canopy_stats]
 
 
 
-# extracting impervious surface percentages
+# impervious surface percentage
 # aligning neighborhood boundaries
 with rasterio.open(impervious_surfaces_raster) as src:
     gdf_imp = base_gdf.to_crs(src.crs)
@@ -94,12 +79,92 @@ forest_pixels = (land_cover_df.get(41,0) + land_cover_df.get(42,0) + land_cover_
 base_gdf['pct_nlcd_forest_total'] = (forest_pixels/total_pixels) * 100.0
 
 
+# lst (target)
+# winter
+winter_gdf = base_gdf.copy()
+# aligning neighborhood boundaries
+with rasterio.open(lst_raster_winter) as src:
+    winter_gdf_lst = winter_gdf.to_crs(src.crs)
+
+# extracting lst
+lst_stats = zonal_stats(winter_gdf_lst, lst_raster_winter, stats = ["mean", "min", "max", "std"], nodata = np.nan)
+
+# converting from kelvins to celsius
+winter_gdf['lst_mean_c'] = [(s["mean"] - 273.15) if (s["mean"] and s["mean"] > 100) else np.nan for s in lst_stats]
+winter_gdf['lst_min_c'] = [(s["min"] - 273.15) if (s["min"] and s["min"] > 100) else np.nan for s in lst_stats]
+winter_gdf['lst_max_c'] = [(s["max"] - 273.15) if (s["max"] and s["max"] > 100) else np.nan for s in lst_stats]
+winter_gdf['lst_std_c'] = [s['std'] for s in lst_stats]
+
+# adding season label
+winter_gdf['season'] = 'winter'
+
+# spring
+spring_gdf = base_gdf.copy()
+# aligning neighborhood boundaries
+with rasterio.open(lst_raster_spring) as src:
+    spring_gdf_lst = spring_gdf.to_crs(src.crs)
+
+# extracting lst
+lst_stats = zonal_stats(spring_gdf_lst, lst_raster_spring, stats = ["mean", "min", "max", "std"], nodata = np.nan)
+
+# converting from kelvins to celsius
+spring_gdf['lst_mean_c'] = [(s["mean"] - 273.15) if (s["mean"] and s["mean"] > 100) else np.nan for s in lst_stats]
+spring_gdf['lst_min_c'] = [(s["min"] - 273.15) if (s["min"] and s["min"] > 100) else np.nan for s in lst_stats]
+spring_gdf['lst_max_c'] = [(s["max"] - 273.15) if (s["max"] and s["max"] > 100) else np.nan for s in lst_stats]
+spring_gdf['lst_std_c'] = [s['std'] for s in lst_stats]
+
+# adding season label
+spring_gdf['season'] = 'spring'
+
+# summer
+summer_gdf = base_gdf.copy()
+# aligning neighborhood boundaries
+with rasterio.open(lst_raster_summer) as src:
+    summer_gdf_lst = summer_gdf.to_crs(src.crs)
+
+# extracting lst
+lst_stats = zonal_stats(summer_gdf_lst, lst_raster_summer, stats = ["mean", "min", "max", "std"], nodata = np.nan)
+
+# converting from kelvins to celsius
+summer_gdf['lst_mean_c'] = [(s["mean"] - 273.15) if (s["mean"] and s["mean"] > 100) else np.nan for s in lst_stats]
+summer_gdf['lst_min_c'] = [(s["min"] - 273.15) if (s["min"] and s["min"] > 100) else np.nan for s in lst_stats]
+summer_gdf['lst_max_c'] = [(s["max"] - 273.15) if (s["max"] and s["max"] > 100) else np.nan for s in lst_stats]
+summer_gdf['lst_std_c'] = [s['std'] for s in lst_stats]
+
+# adding season label
+summer_gdf['season'] = 'summer'
+
+# fall
+fall_gdf = base_gdf.copy()
+# aligning neighborhood boundaries
+with rasterio.open(lst_raster_fall) as src:
+    fall_gdf_lst = fall_gdf.to_crs(src.crs)
+
+# extracting lst
+lst_stats = zonal_stats(fall_gdf_lst, lst_raster_fall, stats = ["mean", "min", "max", "std"], nodata = np.nan)
+
+# converting from kelvins to celsius
+fall_gdf['lst_mean_c'] = [(s["mean"] - 273.15) if (s["mean"] and s["mean"] > 100) else np.nan for s in lst_stats]
+fall_gdf['lst_min_c'] = [(s["min"] - 273.15) if (s["min"] and s["min"] > 100) else np.nan for s in lst_stats]
+fall_gdf['lst_max_c'] = [(s["max"] - 273.15) if (s["max"] and s["max"] > 100) else np.nan for s in lst_stats]
+fall_gdf['lst_std_c'] = [s['std'] for s in lst_stats]
+
+# adding season label
+fall_gdf['season'] = 'fall'
+
+# aggregating season gdfs
+full_gdf = pd.concat([winter_gdf, spring_gdf, summer_gdf, fall_gdf], ignore_index=True)
+
+
 
 # export csv
-id_cols = [col for col in ['OBJECTID', 'NAME', 'NEIGHBORHO', 'NPU', 'GlobalID', 'STATENAME'] if col in base_gdf.columns]
+id_cols = [col for col in ['OBJECTID', 'NAME', 'NEIGHBORHO', 'NPU', 'GlobalID', 'STATENAME'] if col in full_gdf.columns]
 
 data_cols = [
     'area_sq_m',
+    'centroid_x',
+    'centroid_y',
+    'season',
     'lst_mean_c',
     'lst_min_c',
     'lst_max_c',
@@ -116,5 +181,5 @@ data_cols = [
     'pct_nlcd_forest_total'
 ]
 
-export_df = pd.DataFrame(base_gdf[id_cols + data_cols])
+export_df = pd.DataFrame(full_gdf[id_cols + data_cols])
 export_df.to_csv(output_csv, index = False)
