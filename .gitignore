@@ -18,3 +18,10 @@ NLCD Land Cover Data 2023/
 *.tiff
 *.tif
 venv/
+
+# Ignore Inference Log
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+inference.log

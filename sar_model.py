@@ -266,3 +266,58 @@ final_metrics = evaluate_summer_sar_celsius(
     final_preds_log,
     title=f"FINAL TUNED SAR (k={best_k}, {best_spec})"
 )
+
+
+
+
+# -------------------------------------------------------------
+# 5. Prepare & Serialize Model Artifact for Deployment
+# -------------------------------------------------------------
+import joblib
+from datetime import datetime
+
+# Build a single-date 248-neighborhood reference map (baseline scene_date where dummies == 0)
+date_dummy_cols = [c for c in best_features if c.startswith("scene_date_")]
+baseline_mask = (df_cleaned[date_dummy_cols].sum(axis=1) == 0)
+df_ref = df_cleaned.loc[baseline_mask].copy().reset_index(drop=True)
+
+# Construct the 248 x 248 spatial weights matrix (k=12) for the single reference scene
+coords_ref = np.column_stack((df_ref["centroid_x"], df_ref["centroid_y"]))
+w_ref = libpysal.weights.KNN.from_array(coords_ref, k=best_k)
+w_ref.transform = "r"
+W_ref_dense = w_ref.full()[0]
+
+# Precompute the spatial multiplier M = (I - rho * W)^(-1) for instant equilibrium inference
+rho_final = float(final_sar.rho)
+betas_final = final_sar.betas[:-1].flatten()  # [CONSTANT, beta_1, ..., beta_p]
+n_nbhd = len(df_ref)
+spatial_multiplier = np.linalg.inv(np.eye(n_nbhd) - rho_final * W_ref_dense)
+
+# Store baseline predicted Celsius temperatures across all 248 neighborhoods
+X_ref_scaled = scaler_final.transform(df_ref[best_features].values)
+X_ref_const = np.column_stack([np.ones(n_nbhd), X_ref_scaled])
+df_ref["baseline_pred_c"] = np.exp(spatial_multiplier @ (X_ref_const @ betas_final))
+
+# Serialize model artifact + metadata for reproducibility and traceability
+sar_artifact = {
+    "metadata": {
+        "model_name": "Atlanta_UHI_SAR_Model",
+        "model_version": "1.0.0",
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "k_neighbors": best_k,
+        "feature_spec": best_spec,
+        "target": target,
+        "holdout_metrics": final_metrics,
+    },
+    "best_features": list(best_features),
+    "scaler": scaler_final,
+    "betas": betas_final,
+    "rho": rho_final,
+    "W_ref": W_ref_dense,
+    "spatial_multiplier": spatial_multiplier,
+    "df_ref": df_ref,
+}
+
+artifact_path = "sar_model_artifact.joblib"
+joblib.dump(sar_artifact, artifact_path)
+print(f"\nModel saved as {artifact_path}")
