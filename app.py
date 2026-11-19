@@ -1,6 +1,7 @@
 import os
 import streamlit as st
 import geopandas as gpd
+import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -10,10 +11,127 @@ st.set_page_config(page_title="Atlanta UHI Cooling Simulator", layout="wide")
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8080")
 BOUNDARY_FILE = "Official Atlanta Neighborhood Boundaries.geojson"
+ARTIFACT_FILE = "sar_model_artifact.joblib"
+
+SQ_M_PER_ACRE = 4046.86
+CANOPY_SQ_M_PER_TREE = 50.0
+TREE_PIT_IMPERVIOUS_OFFSET_SQ_M = 9.0
 
 
 def c_to_f(temp_c: float) -> float:
     return (temp_c * 9.0 / 5.0) + 32.0
+
+
+@st.cache_resource
+def load_local_artifact():
+    return joblib.load(ARTIFACT_FILE)
+
+
+def run_local_sar_prediction(
+    neighborhood_name: str,
+    new_dev_acres: float,
+    trees_added: int,
+    parking_removed_acres: float,
+    building_removed_acres: float,
+    park_added_acres: float,
+):
+    """Standalone SAR equilibrium inference used when FastAPI backend is not reachable (e.g., Streamlit Cloud)."""
+    artifact = load_local_artifact()
+    df_ref = artifact["df_ref"]
+    best_features = artifact["best_features"]
+    scaler = artifact["scaler"]
+    betas = artifact["betas"]
+    W_ref = artifact["W_ref"]
+    spatial_multiplier = artifact["spatial_multiplier"]
+
+    nbhd_idx = int(df_ref.index[df_ref["NAME"] == neighborhood_name][0])
+    df_sim = df_ref.copy()
+    area = float(df_sim.loc[nbhd_idx, "area_sq_m"])
+
+    # 1. Plant mature urban trees
+    delta_canopy_trees = (trees_added * CANOPY_SQ_M_PER_TREE) / area
+    delta_pit_imp = (trees_added * TREE_PIT_IMPERVIOUS_OFFSET_SQ_M) / area
+    df_sim.loc[nbhd_idx, "tree_canopy_per_sq_meter_unit"] = np.clip(
+        df_sim.loc[nbhd_idx, "tree_canopy_per_sq_meter_unit"] + delta_canopy_trees, 0.0, 1.0
+    )
+    df_sim.loc[nbhd_idx, "pct_nlcd_forest_total"] = np.clip(
+        df_sim.loc[nbhd_idx, "pct_nlcd_forest_total"] + delta_canopy_trees * 100.0, 0.0, 100.0
+    )
+    df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] = np.clip(
+        df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] - delta_pit_imp, 0.0, 1.0
+    )
+
+    # 2. Remove asphalt parking lot
+    delta_imp_lot = (parking_removed_acres * SQ_M_PER_ACRE) / area
+    df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] = np.clip(
+        df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] - delta_imp_lot, 0.0, 1.0
+    )
+    shift_pct_lot = min(float(df_sim.loc[nbhd_idx, "pct_nlcd_dev_high_24"]), delta_imp_lot * 100.0)
+    df_sim.loc[nbhd_idx, "pct_nlcd_dev_high_24"] -= shift_pct_lot
+    df_sim.loc[nbhd_idx, "pct_nlcd_dev_open_21"] += shift_pct_lot
+
+    # 3. Remove building / structure footprint
+    delta_imp_bldg = (building_removed_acres * SQ_M_PER_ACRE) / area
+    df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] = np.clip(
+        df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] - delta_imp_bldg, 0.0, 1.0
+    )
+    target_pct_bldg = delta_imp_bldg * 100.0
+    shift_med = min(float(df_sim.loc[nbhd_idx, "pct_nlcd_dev_med_23"]), target_pct_bldg)
+    df_sim.loc[nbhd_idx, "pct_nlcd_dev_med_23"] -= shift_med
+    rem_pct_bldg = target_pct_bldg - shift_med
+    shift_high = min(float(df_sim.loc[nbhd_idx, "pct_nlcd_dev_high_24"]), rem_pct_bldg)
+    df_sim.loc[nbhd_idx, "pct_nlcd_dev_high_24"] -= shift_high
+    df_sim.loc[nbhd_idx, "pct_nlcd_dev_open_21"] += shift_med + shift_high
+
+    # 4. Add urban park / green space
+    delta_park_share = (park_added_acres * SQ_M_PER_ACRE) / area
+    df_sim.loc[nbhd_idx, "pct_nlcd_forest_total"] = np.clip(
+        df_sim.loc[nbhd_idx, "pct_nlcd_forest_total"] + delta_park_share * 100.0, 0.0, 100.0
+    )
+    df_sim.loc[nbhd_idx, "tree_canopy_per_sq_meter_unit"] = np.clip(
+        df_sim.loc[nbhd_idx, "tree_canopy_per_sq_meter_unit"] + delta_park_share, 0.0, 1.0
+    )
+
+    # 5. New construction
+    delta_dev_share = (new_dev_acres * SQ_M_PER_ACRE) / area
+    df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] = np.clip(
+        df_sim.loc[nbhd_idx, "impervious_surfaces_per_sq_meter_unit"] + delta_dev_share, 0.0, 1.0
+    )
+    df_sim.loc[nbhd_idx, "pct_nlcd_dev_med_23"] = np.clip(
+        df_sim.loc[nbhd_idx, "pct_nlcd_dev_med_23"] + delta_dev_share * 100.0, 0.0, 100.0
+    )
+
+    X_scaled = scaler.transform(df_sim[best_features].values)
+    X_const = np.column_stack([np.ones(len(df_sim)), X_scaled])
+    sim_temps_c = np.exp(spatial_multiplier @ (X_const @ betas))
+
+    baseline_c = float(df_ref.loc[nbhd_idx, "baseline_pred_c"])
+    simulated_c = float(sim_temps_c[nbhd_idx])
+    delta_c = simulated_c - baseline_c
+
+    neighbor_mask = W_ref[nbhd_idx] > 0
+    avg_neighbor_delta_c = float(
+        np.mean(sim_temps_c[neighbor_mask] - df_ref.loc[neighbor_mask, "baseline_pred_c"].values)
+    )
+
+    all_predictions = [
+        {
+            "NAME": str(df_ref.loc[i, "NAME"]),
+            "baseline_pred_c": float(df_ref.loc[i, "baseline_pred_c"]),
+            "simulated_pred_c": float(sim_temps_c[i]),
+            "delta_c": float(sim_temps_c[i] - df_ref.loc[i, "baseline_pred_c"]),
+        }
+        for i in range(len(df_ref))
+    ]
+
+    return {
+        "target_neighborhood": neighborhood_name,
+        "baseline_temp_c": round(baseline_c, 4),
+        "simulated_temp_c": round(simulated_c, 4),
+        "temp_change_c": round(delta_c, 4),
+        "avg_neighbor_spillover_c": round(avg_neighbor_delta_c, 5),
+        "all_neighborhoods": all_predictions,
+    }
 
 
 @st.cache_data
@@ -22,10 +140,17 @@ def load_boundary_and_baseline():
     if gdf.crs is not None and gdf.crs.to_epsg() != 4326:
         gdf = gdf.to_crs(epsg=4326)
 
-    resp = requests.get(f"{API_URL}/baseline", timeout=10)
-    resp.raise_for_status()
-    df_base = pd.DataFrame(resp.json()["neighborhoods"])
-    return gdf, df_base
+    try:
+        resp = requests.get(f"{API_URL}/baseline", timeout=3)
+        resp.raise_for_status()
+        df_base = pd.DataFrame(resp.json()["neighborhoods"])
+        use_api = True
+    except Exception:
+        artifact = load_local_artifact()
+        df_base = artifact["df_ref"].copy()
+        use_api = False
+
+    return gdf, df_base, use_api
 
 
 def classify_heat_risk(temp_c, q33, q66):
@@ -38,12 +163,9 @@ def classify_heat_risk(temp_c, q33, q66):
 
 # --- Load Map Boundaries & Baseline Model State ---
 try:
-    gdf, df_base = load_boundary_and_baseline()
+    gdf, df_base, use_api = load_boundary_and_baseline()
 except Exception as e:
-    st.error(
-        f"Could not load boundary file '{BOUNDARY_FILE}' or reach FastAPI at {API_URL}. "
-        f"Make sure `uvicorn api:app --reload --port 8080` is running.\n\nDetails: {e}"
-    )
+    st.error(f"Could not load boundary file '{BOUNDARY_FILE}' or model artifact '{ARTIFACT_FILE}'.\n\nDetails: {e}")
     st.stop()
 
 q33, q66 = np.percentile(df_base["baseline_pred_c"], [33, 66])
@@ -121,18 +243,27 @@ with col_controls:
     building_removed = st.slider("Remove Building / Structure Footprint (acres)", 0.0, 15.0, 0.0, 0.5)
     park_added = st.slider("Add New Urban Park / Green Space (acres)", 0.0, 20.0, 0.0, 0.5)
 
-    # Call FastAPI /predict endpoint (Step 5 -> Step 6 integration)
-    payload = {
-        "neighborhood_name": selected_nbhd,
-        "new_dev_acres": new_dev_acres,
-        "trees_added": trees_added,
-        "parking_removed_acres": parking_removed,
-        "building_removed_acres": building_removed,
-        "park_added_acres": park_added,
-    }
-    pred_resp = requests.post(f"{API_URL}/predict", json=payload, timeout=10)
-    pred_resp.raise_for_status()
-    sim_data = pred_resp.json()
+    if use_api:
+        payload = {
+            "neighborhood_name": selected_nbhd,
+            "new_dev_acres": new_dev_acres,
+            "trees_added": trees_added,
+            "parking_removed_acres": parking_removed,
+            "building_removed_acres": building_removed,
+            "park_added_acres": park_added,
+        }
+        pred_resp = requests.post(f"{API_URL}/predict", json=payload, timeout=10)
+        pred_resp.raise_for_status()
+        sim_data = pred_resp.json()
+    else:
+        sim_data = run_local_sar_prediction(
+            neighborhood_name=selected_nbhd,
+            new_dev_acres=new_dev_acres,
+            trees_added=trees_added,
+            parking_removed_acres=parking_removed,
+            building_removed_acres=building_removed,
+            park_added_acres=park_added,
+        )
 
     sim_temp_c = sim_data["simulated_temp_c"]
     sim_temp_f = c_to_f(sim_temp_c)
