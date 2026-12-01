@@ -11,3 +11,6 @@ plotly
 requests
 pytest
 httpx
+libpysal
+spreg
+scipy
