@@ -1,0 +1,72 @@
+import matplotlib.pyplot as plt
+
+def coef_table(df_params):
+
+    return wandb.Table(dataframe=df_params.rename(columns={
+        "Parameter": "Feature", "z_stat": "z_statistic"}))
+
+# Untuned SAR
+with wandb.init(entity=ENTITY, project=PROJECT, group="SAR", job_type="baseline",
+                name="sar-untuned-k5",
+                config={"model": "ML_Lag", "weights": "scene-blocked KNN", "k": 5,
+                        "features": sar_base_features, "target": target}) as run:
+    run.log({
+        "test/r2": untuned_metrics["summer_r2"],
+        "test/mae_c": untuned_metrics["summer_mae_c"],
+        "test/rmse_c": untuned_metrics["summer_rmse_c"],
+        "rho": float(untuned_sar.rho),
+        "aic": float(untuned_sar.aic),
+        "log_likelihood": float(untuned_sar.logll),
+        "pseudo_r2": float(untuned_sar.pr2),
+    })
+
+# Spatial CV tuning
+for rec in tuning_records:
+    with wandb.init(entity=ENTITY, project=PROJECT, group="SAR-tuning", job_type="cv-tuning",
+                    name=f"sar-k{rec['k']}-{rec['spec_name']}",
+                    config={"model": "ML_Lag", "k": rec["k"], "spec": rec["spec_name"],
+                            "n_features": len(rec["features"])}) as run:
+        run.log({"cv/mae_c": rec["cv_mae_c"],
+                 "cv/rmse_c": rec["cv_rmse_c"],
+                 "cv/mean_rho": rec["mean_rho"]})
+
+# Final tuned SAR
+moran_resid = Moran(final_sar.u.flatten(), w_tv_final)
+y_true_c = np.exp(df_test_final[target].values)
+y_pred_c = np.exp(final_preds_log)
+
+with wandb.init(entity=ENTITY, project=PROJECT, group="SAR", job_type="final",
+                name=f"sar-final-k{best_k}",
+                config={"model": "ML_Lag", "weights": "scene-blocked KNN", "k": best_k,
+                        "spec": best_spec, "features": best_features, "target": target}) as run:
+    run.log({
+        "test/r2": final_metrics["summer_r2"],
+        "test/mae_c": final_metrics["summer_mae_c"],
+        "test/rmse_c": final_metrics["summer_rmse_c"],
+        "cv/mae_c": best_cfg["cv_mae_c"],
+        "rho": float(final_sar.rho),
+        "aic": float(final_sar.aic),
+        "log_likelihood": float(final_sar.logll),
+        "pseudo_r2": float(final_sar.pr2),
+        "train_resid_moran_I": moran_resid.I,
+        "train_resid_moran_p": moran_resid.p_sim,
+        "coefficients_summary": coef_table(df_sar_params),
+    })
+
+    # Predictions table
+    preds = df_test_final[["NAME", "scene_date"]].copy()
+    preds["actual_c"], preds["predicted_c"] = y_true_c, y_pred_c
+    preds["error_c"] = preds["predicted_c"] - preds["actual_c"]
+    run.log({"test/predictions": wandb.Table(dataframe=preds)})
+
+    # Actual vs. predicted plot
+    fig, ax = plt.subplots(figsize=(5, 5))
+    ax.scatter(y_true_c, y_pred_c, s=10, alpha=0.6)
+    lims = [min(y_true_c.min(), y_pred_c.min()), max(y_true_c.max(), y_pred_c.max())]
+    ax.plot(lims, lims, color="gray", lw=1)
+    ax.set_xlabel("Actual LST (°C)"); ax.set_ylabel("Predicted LST (°C)")
+    ax.set_title(f"Final SAR (k={best_k})")
+    run.log({"test/actual_vs_predicted": wandb.Image(fig)})
+    plt.close(fig)
+
+print("Logged 10 SAR runs to W&B.")
