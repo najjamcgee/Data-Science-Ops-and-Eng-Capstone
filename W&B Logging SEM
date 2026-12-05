@@ -1,0 +1,146 @@
+!pip install -q wandb esda libpysal spreg
+
+import os
+import wandb
+import libpysal
+import numpy as np
+import pandas as pd
+from functools import reduce
+from spreg import ML_Error
+from esda.moran import Moran
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+
+if not os.path.exists("/content/drive/MyDrive"):
+    from google.colab import drive
+    drive.mount("/content/drive")
+
+df_train_val = pd.read_csv("/content/drive/MyDrive/Data Engineering Capstone/train_val_data.csv")
+df_test = pd.read_csv("/content/drive/MyDrive/Data Engineering Capstone/test_data.csv")
+
+
+target = "log_lst_mean_c"
+best_k_sem = 3
+best_spec_sem = "land_cover_only"
+cv_mae_sem = 1.5328
+
+date_cols = sorted([c for c in df_train_val.columns if c.startswith("scene_date_")])
+best_features_sem = [
+    "pct_nlcd_dev_open_21",
+    "pct_nlcd_dev_low_22",
+    "pct_nlcd_dev_med_23",
+    "pct_nlcd_dev_high_24",
+    "pct_nlcd_forest_total",
+    "tree_canopy_per_sq_meter_unit",
+    "impervious_surfaces_per_sq_meter_unit",
+    *date_cols
+]
+
+
+def build_scene_blocked_weights(df_subset, scene_col="scene_date", k=5):
+    df_sub = df_subset.copy()
+    if scene_col not in df_sub.columns:
+        dummy_cols = sorted([c for c in df_sub.columns if c.startswith(f"{scene_col}_")])
+        conditions = [df_sub[c] == 1 for c in dummy_cols]
+        choices = [c.replace(f"{scene_col}_", "") for c in dummy_cols]
+        df_sub[scene_col] = np.select(conditions, choices, default="baseline_date")
+    df_sorted = df_sub.sort_values(scene_col).reset_index(drop=True)
+    w_blocks = []
+    for _, grp in df_sorted.groupby(scene_col, sort=False):
+        coords = np.column_stack((grp["centroid_x"], grp["centroid_y"]))
+        k_eff = min(k, len(grp) - 1)
+        w_scene = libpysal.weights.KNN.from_array(coords, k=k_eff, ids=grp.index.tolist())
+        w_blocks.append(w_scene)
+    w_panel = reduce(libpysal.weights.w_union, w_blocks) if len(w_blocks) > 1 else w_blocks[0]
+    w_panel.transform = "r"
+    return df_sorted, w_panel
+
+
+wandb.login()
+run = wandb.init(
+    entity="najjamcgee-georgia-state-university",
+    project="atlanta-urban-heat-island",
+    name="SEM-Final-Model",
+    job_type="model-evaluation",
+    config={
+        "model_type": "Spatial Error Model (ML_Error)",
+        "k_neighbors": best_k_sem,
+        "feature_spec": best_spec_sem,
+        "features": best_features_sem,
+        "target": target,
+        "weights_type": "Scene-Blocked KNN (row-standardized)"
+    }
+)
+
+
+df_tv_sem, w_tv_sem = build_scene_blocked_weights(
+    df_train_val, scene_col="scene_date", k=best_k_sem
+)
+
+scaler_sem = StandardScaler()
+X_tv_sem = scaler_sem.fit_transform(df_tv_sem[best_features_sem].values)
+y_tv_sem = df_tv_sem[target].values.reshape(-1, 1)
+
+
+sem_model = ML_Error(
+    y_tv_sem,
+    X_tv_sem,
+    w=w_tv_sem,
+    name_y=target,
+    name_x=best_features_sem
+)
+
+lam = float(sem_model.lam)
+lam_pval = float(sem_model.z_stat[-1][1])
+moran_resid = Moran(sem_model.e_filtered.flatten(), w_tv_sem)
+
+print(f"Final SEM Lambda (λ): {lam:.4f} (p = {lam_pval:.4e}) | AIC: {float(sem_model.aic):.2f}")
+print(f"Filtered Residual Moran's I: {moran_resid.I:.4f} (p = {moran_resid.p_sim:.4f})")
+
+
+X_test_scaled = scaler_sem.transform(df_test[best_features_sem].values)
+X_test_const = np.column_stack([np.ones(len(df_test)), X_test_scaled])
+betas_sem = sem_model.betas[:-1].flatten()
+
+test_preds_log = X_test_const @ betas_sem
+y_test_c = np.exp(df_test[target].values)
+y_pred_c = np.exp(test_preds_log)
+
+test_r2_c = float(r2_score(y_test_c, y_pred_c))
+test_mae_c = float(mean_absolute_error(y_test_c, y_pred_c))
+test_rmse_c = float(np.sqrt(mean_squared_error(y_test_c, y_pred_c)))
+test_mae_log = float(mean_absolute_error(df_test[target].values, test_preds_log))
+
+print("\n" + "=" * 55)
+print(f"=== FINAL TUNED SEM (k={best_k_sem}, {best_spec_sem}) ===")
+print("=" * 55)
+print(f"Summer R²:   {test_r2_c:.4f}")
+print(f"Summer MAE:  {test_mae_c:.2f} °C")
+print(f"Summer RMSE: {test_rmse_c:.2f} °C")
+print("=" * 55)
+
+
+wandb.log({
+    "train_aic": float(sem_model.aic),
+    "train_log_likelihood": float(sem_model.logll),
+    "spatial_lambda": lam,
+    "spatial_lambda_pvalue": lam_pval,
+    "residual_morans_i": float(moran_resid.I),
+    "residual_morans_p_sim": float(moran_resid.p_sim),
+    "cv_mae_c": cv_mae_sem,
+    "test_summer_r2": test_r2_c,
+    "test_summer_mae_c": test_mae_c,
+    "test_summer_rmse_c": test_rmse_c,
+    "test_mae_log": test_mae_log,
+})
+
+coef_names = ["const"] + list(best_features_sem) + ["lambda"]
+coef_table = wandb.Table(
+    columns=["feature", "coefficient", "std_err", "z_stat", "p_value"],
+    data=[
+        [name, float(b[0]), float(se), float(z[0]), float(z[1])]
+        for name, b, se, z in zip(coef_names, sem_model.betas, sem_model.std_err, sem_model.z_stat)
+    ]
+)
+wandb.log({"sem_coefficients": coef_table})
+wandb.finish()
